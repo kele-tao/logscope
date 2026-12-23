@@ -1,44 +1,41 @@
 # Roadmap
 
-The honest list of what v1.0 does not do, in rough priority order. Anything that
-was cut from the release is recorded here rather than quietly dropped.
-
-## Cut from v1.0, deliberately
-
-1. **Multi-file ingestion.** Each analysis command takes one path (or stdin).
-   `logscope analyze a.log b.log` exits 2 with a message telling you to
-   concatenate first. Merging several files with different dialects needs a
-   per-file clock reconciliation story, and a half-done version would produce
-   misleading timelines -- so it waits for a real design.
-2. **Multi-line stack traces.** A Java or Python traceback is currently treated
-   as N separate events; only the first line carries a timestamp and the rest
-   are bucketed onto it. Stack-aware folding is the single biggest quality gap
-   for application logs.
-3. **Kubernetes / Docker log prefix unwrapping.** Docker JSON is supported as
-   JSON lines, but the inner `log`/`stream` envelope of `docker logs` and the
-   CRI `2016-... stdout F` prefix are not yet peeled before template mining.
-4. **Time-zone aware buckets.** Timestamps are normalised to naive local time
-   taken from the log itself. `--tz` is not implemented; a log mixing offsets
-   will bucket by wall-clock time, not by instant.
-5. **Windows Event Log export.** Only text logs are read.
+The honest list of what logscope does not do yet, in rough priority order.
+Anything cut from a release is recorded here rather than quietly dropped.
 
 ## Next
 
-- **Stack folding.** Continuation-line detection (no timestamp + indented or
-  starts with "at " / "Traceback" / "Caused by") attached to the parent event.
+- **Stack folding.** Continuation-line detection (no timestamp, indented or
+  starting with "at " / "Traceback" / "Caused by") attached to the parent event.
+  A multi-line traceback is currently N events, which is the single biggest
+  quality gap for application logs.
 - **Per-host baselines.** Detecting that api-01 spikes while api-02 stays flat is
   a much stronger signal than a service-wide spike. Needs a `--group-by` flag
   and a per-group EWMA.
 - **Trend-aware novelty.** The current novelty score is count x novelty against
   the whole file. A template that is rare *and* rising fast should rank higher
   than one that is rare and dead.
-- **SARIF / JUnit output** so `--fail-on error` findings can be surfaced in code
-  scanning or CI test reports.
+- **JUnit / pull-request annotations** next to the SARIF export, so `--fail-on`
+  findings also land in a test report or on the diff that caused them.
 - **Template curation file** (`logscope.toml`) for teams that want to pin known
   templates or suppress a noisy one without lowering `--threshold` globally.
+
+## Known limits of the current implementation
+
+- **Merged files are compared by wall clock.** Several files are read as one
+  timeline and every timestamp is used exactly as written; a log mixing UTC and
+  local-time offsets buckets by wall-clock time, not by instant. `--tz` does not
+  exist yet.
+- **One time window per run.** `--since`/`--until` apply to the whole merged
+  run, not to individual files.
+- **Kubernetes / Docker log prefix unwrapping.** Docker JSON is supported as
+  JSON lines, but the inner `log`/`stream` envelope of `docker logs` and the
+  CRI `2016-... stdout F` prefix are not peeled before template mining.
+- **Windows Event Log export.** Only text logs are read.
 
 ## Not planned
 
 - Streaming/daemon mode tailing a live file. This is a batch analyser; for live
   tailing, pipe the last N lines through stdin.
-- A web UI. The HTML report is deliberately a single static file.
+- A web UI. The HTML report is deliberately a single static file, and the SARIF
+  export is how the same findings reach a bigger console.

@@ -33,6 +33,8 @@ __all__ = [
     "parse_timestamp",
     "normalise_level",
     "open_events",
+    "open_events_many",
+    "MultiReader",
     "FORMATS",
 ]
 
@@ -517,6 +519,11 @@ class Reader:
             self._resolved = True
         return self._fmt
 
+    def close(self) -> None:
+        """Close the underlying stream; stdin is shared with the caller and stays open."""
+        if self.stream is not sys.stdin:
+            self.stream.close()
+
     def __iter__(self) -> Iterator[Event]:
         fmt = self.format
         parser = _PARSERS[fmt]
@@ -544,6 +551,78 @@ class Reader:
                     fallback = event.ts
             yield event
         self._fallback_ts = fallback
+
+
+class MultiReader:
+    """Read several logs as one event stream.
+
+    Every file keeps its own dialect detection and its own line counter, so
+    merging a Python application log with an nginx access log just works: the
+    events land on the same timeline and the report says ``python+cli``.
+    """
+
+    def __init__(self, readers: list[Reader], origin: str):
+        self.readers = readers
+        self.origin = origin
+
+    @property
+    def stats(self) -> ParseStats:
+        """Combined parse statistics of every file read so far."""
+        merged = ParseStats()
+        for reader in self.readers:
+            part = reader.stats
+            merged.lines += part.lines
+            merged.parsed += part.parsed
+            merged.timestamped += part.timestamped
+            for fmt, count in part.by_format.items():
+                merged.by_format[fmt] = merged.by_format.get(fmt, 0) + count
+        return merged
+
+    @property
+    def format(self) -> str:
+        """Resolved dialects in file order, e.g. ``python+cli``."""
+        names: list[str] = []
+        for reader in self.readers:
+            name = reader.format
+            if name not in names:
+                names.append(name)
+        return "+".join(names)
+
+    def __iter__(self) -> Iterator[Event]:
+        for reader in self.readers:
+            yield from reader
+
+    def close(self) -> None:
+        for reader in self.readers:
+            reader.close()
+
+
+def _origin(paths: list[str]) -> str:
+    """Short label for one or more paths, the way it appears in headers."""
+    shown = [path if path != "-" else "<stdin>" for path in paths]
+    if len(shown) <= 3:
+        return " + ".join(shown)
+    return "%s + %s + %d more" % (shown[0], shown[1], len(shown) - 2)
+
+
+def open_events_many(paths: Iterable[str], fmt: str = "auto") -> Reader | MultiReader:
+    """Open one or more logs as a single event stream.
+
+    A single path returns a plain Reader, so the one-file behaviour (and its
+    origin label) is exactly what it always was.
+    """
+    wanted = list(paths) or ["-"]
+    if len(wanted) == 1:
+        return open_events(wanted[0], fmt=fmt)
+    readers: list[Reader] = []
+    try:
+        for path in wanted:
+            readers.append(open_events(path, fmt=fmt))
+    except OSError:
+        for reader in readers:
+            reader.close()
+        raise
+    return MultiReader(readers, origin=_origin(wanted))
 
 
 def open_events(path: str, fmt: str = "auto") -> Reader:

@@ -21,3 +21,6 @@ jobs:
       - run: python -m logscope incidents examples/app.log --top 2
       - run: python -m logscope report examples/app.log --out /tmp/report.html
       - run: test -s /tmp/report.html
+      - run: python -m logscope sarif examples/app.log --out /tmp/findings.sarif
+      - run: test -s /tmp/findings.sarif
+      - run: python -m logscope analyze examples/app.log examples/nginx.log --top 2

@@ -11,9 +11,9 @@
       "templates": 27,
       "anomalies": 5,
       "incidents": 1,
-      "median_s": 0.079,
-      "best_s": 0.078,
-      "mb_per_s": 5.89,
+      "median_s": 0.155,
+      "best_s": 0.152,
+      "mb_per_s": 2.99,
       "peak_mb": 0.19
     },
     {
@@ -22,9 +22,9 @@
       "templates": 27,
       "anomalies": 7,
       "incidents": 2,
-      "median_s": 0.31,
-      "best_s": 0.292,
-      "mb_per_s": 5.97,
+      "median_s": 0.624,
+      "best_s": 0.578,
+      "mb_per_s": 2.97,
       "peak_mb": 0.2
     },
     {
@@ -33,17 +33,17 @@
       "templates": 27,
       "anomalies": 7,
       "incidents": 2,
-      "median_s": 1.706,
-      "best_s": 1.648,
-      "mb_per_s": 3.26,
+      "median_s": 1.84,
+      "best_s": 1.813,
+      "mb_per_s": 3.02,
       "peak_mb": 0.79
     }
   ],
   "scale": {
     "lines": 2100000,
     "size_mb": 194.6,
-    "seconds": 44.3,
-    "peak_mib": 22.0,
-    "mb_per_s": 4.4
+    "seconds": 66.9,
+    "peak_mib": 25.6,
+    "mb_per_s": 2.9
   }
 }

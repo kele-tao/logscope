@@ -169,7 +169,31 @@ def _header(analysis: Analysis, palette: Palette, title: str) -> list[str]:
         palette.bold(str(len(analysis.anomalies))),
         palette.bold(str(len(analysis.incidents))),
     )
-    return [left, right, stats, ""]
+    lines = [left, right, stats]
+    levels = _level_line(analysis, palette)
+    if levels:
+        lines.append(levels)
+    lines.append("")
+    return lines
+
+
+def _level_line(analysis: Analysis, palette: Palette) -> str:
+    """How the accepted events split across log levels, worst level first."""
+    parts: list[str] = []
+    for level in ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"):
+        count = analysis.levels.get(level, 0)
+        if not count:
+            continue
+        label = "%s %s" % (level, _num(count))
+        if level in ("CRITICAL", "ERROR"):
+            parts.append(palette.red(label))
+        elif level == "WARNING":
+            parts.append(palette.yellow(label))
+        else:
+            parts.append(palette.dim(label))
+    if not parts:
+        return ""
+    return "  %s  %s" % (palette.dim("levels"), palette.dim(" | ").join(parts))
 
 
 def render_analyze(analysis: Analysis, top: int = 10, palette: Palette | None = None) -> str:
@@ -180,9 +204,18 @@ def render_analyze(analysis: Analysis, top: int = 10, palette: Palette | None = 
     if hist:
         values = list(hist.values())
         lines.append(
-            "  volume %s  peak %s/bucket"
-            % (p.cyan(sparkline(values, 56)), _num(max(values) if values else 0))
+            "  %s %s  peak %s/bucket"
+            % (p.dim("volume"), p.cyan(sparkline(values, 56)),
+               _num(max(values) if values else 0))
         )
+        errors_hist = analysis.error_histogram()
+        if errors_hist and max(errors_hist.values()) > 0:
+            error_values = [float(value) for value in errors_hist.values()]
+            lines.append(
+                "  %s %s  peak %s/bucket"
+                % (p.dim("errors"), p.red(sparkline(error_values, 56)),
+                   _num(max(error_values)))
+            )
         lines.append("")
 
     lines.append("  %s" % p.bold("TEMPLATES BY VOLUME"))
@@ -239,7 +272,10 @@ def render_incidents(analysis: Analysis, top: int = 5, palette: Palette | None =
         return "\n".join(lines)
 
     shown = analysis.incidents[: max(1, top)]
-    for incident in shown:
+    for index, incident in enumerate(shown):
+        if index:
+            lines.append(p.dim("  " + "\u2500" * 76))
+            lines.append("")
         lines.extend(_render_incident(incident, analysis, p))
     if len(analysis.incidents) > len(shown):
         lines.append(p.dim("  %d more incident(s) not shown (raise --top)"
@@ -327,15 +363,24 @@ def render_timeline(analysis: Analysis, limit: int | None = None,
         bucket = row["bucket"]
         assert isinstance(bucket, _dt.datetime)
         marker = p.red("!") if bucket in anomaly_buckets else " "
-        bar_len = int(round(28.0 * float(row["events"]) / peak)) if peak else 0
-        bar = p.cyan("\u2588" * bar_len)
+        events = float(row["events"])
+        errors = float(row["errors"])
+        bar_len = int(round(28.0 * events / peak)) if peak else 0
+        # The error share of the bucket is painted red at the end of the bar, so a
+        # mostly-red bar reads as "this minute was mostly failures".
+        error_len = int(round(bar_len * min(1.0, errors / events))) if events else 0
+        bar = (p.cyan("\u2588" * (bar_len - error_len))
+               + p.red("\u2588" * error_len)
+               + " " * max(0, 28 - bar_len))
+        error_cell = _num(errors).rjust(7)
+        new_cell = str(row["new_templates"]).rjust(4)
         lines.append(
             " %s%s  %s  %s  %s  %s %s"
             % (marker, bucket.strftime("%m-%d %H:%M").ljust(11),
-               _num(float(row["events"])).rjust(8),
-               _num(float(row["errors"])).rjust(7),
-               str(row["new_templates"]).rjust(4),
-               bar.ljust(28),
+               _num(events).rjust(8),
+               p.red(error_cell) if errors else error_cell,
+               p.cyan(new_cell) if row["new_templates"] else new_cell,
+               bar,
                _short(str(row["top_template"]), 46))
         )
     reopened = sum(1 for incident in analysis.incidents if incident.still_open)
@@ -371,57 +416,148 @@ def render_json(analysis: Analysis, top: int = 10) -> str:
     """Stable JSON for piping into jq."""
     return json.dumps(analysis.to_dict(top), indent=2, ensure_ascii=False, sort_keys=False)
 
+
 # --------------------------------------------------------------------------
 # HTML report
 # --------------------------------------------------------------------------
 
 _CSS = """
-:root{--bg:#0b0f17;--panel:#121826;--line:#1f2937;--fg:#d7dee9;--muted:#8794a8;
+:root{--bg:#070a12;--panel:#0f1624;--panel2:#0b1220;--line:#1e293b;--line2:#2a3648;
+      --fg:#dbe3ee;--muted:#8896ab;--faint:#64748b;
       --red:#ff6b6b;--amber:#fbbf24;--green:#4ade80;--cyan:#22d3ee;--blue:#60a5fa}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);
+body{margin:0;color:var(--fg);background:
+      radial-gradient(1100px 420px at 16% -8%,rgba(96,165,250,.13),transparent 62%),
+      radial-gradient(900px 380px at 94% -6%,rgba(255,107,107,.10),transparent 62%),var(--bg);
      font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 code,pre,.mono{font-family:ui-monospace,SFMono-Regular,Consolas,"Cascadia Mono",monospace}
-.wrap{max-width:1180px;margin:0 auto;padding:36px 28px 64px}
-h1{font-size:30px;margin:0 0 6px;letter-spacing:-.4px}
-h2{font-size:19px;margin:38px 0 14px;letter-spacing:-.2px}
-h2 .n{color:var(--muted);font-weight:500;font-size:14px;margin-left:8px}
-.sub{color:var(--muted);font-size:14px;margin:0 0 22px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:22px 0 8px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
-.card .k{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.08em}
-.card .v{font-size:24px;font-weight:650;margin-top:6px}
-.card.bad .v{color:var(--red)}.card.warn .v{color:var(--amber)}.card.good .v{color:var(--green)}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin:14px 0}
-.panel h3{margin:0 0 6px;font-size:17px}
+.wrap{max-width:1160px;margin:0 auto;padding:24px 26px 64px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:28px;
+     padding-bottom:14px;border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15.5px;letter-spacing:-.2px}
+.brand .glyph{width:20px;height:20px;border-radius:6px;
+     background:linear-gradient(140deg,var(--cyan),var(--blue) 55%,#a78bfa);
+     box-shadow:0 0 0 1px rgba(255,255,255,.09),0 6px 18px rgba(34,211,238,.18)}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:999px;
+      padding:3px 10px;background:rgba(255,255,255,.02)}
+h1{font-size:28px;line-height:1.24;margin:0 0 8px;letter-spacing:-.5px;font-weight:680}
+h2{font-size:18px;margin:40px 0 12px;letter-spacing:-.2px;display:flex;align-items:baseline;
+   gap:10px;flex-wrap:wrap}
+h2 .n{color:var(--muted);font-weight:500;font-size:13px}
+.sub{color:var(--muted);font-size:13.5px;margin:0 0 22px;line-height:1.6}
+.sub b{color:var(--fg);font-weight:600}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:22px 0 10px}
+.card{background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,0)) ,var(--panel);
+      border:1px solid var(--line);border-radius:12px;padding:13px 15px 12px}
+.card .k{color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.09em}
+.card .v{font-size:25px;font-weight:660;margin-top:5px;line-height:1.1;font-variant-numeric:tabular-nums}
+.card .h{color:var(--faint);font-size:11.5px;margin-top:4px}
+.card.bad{border-color:rgba(255,107,107,.35)}.card.bad .v{color:var(--red)}
+.card.warn{border-color:rgba(251,191,36,.28)}.card.warn .v{color:var(--amber)}
+.card.good .v{color:var(--green)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;
+       margin:14px 0}
+.lv-head{display:flex;align-items:baseline;gap:10px;margin-bottom:10px;font-size:14px}
+.lv-head .n{color:var(--muted);font-size:12.5px}
+.lv-bar{display:flex;height:10px;border-radius:6px;overflow:hidden;background:#16202f}
+.lv-bar .seg{display:block;height:100%;min-width:2px}
+.lv-bar .seg+.seg{margin-left:1px}
+.lv-legend{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:11px;font-size:12.5px;color:var(--muted)}
+.lv-legend .lg{display:inline-flex;align-items:center;gap:6px}
+.lv-legend i{width:9px;height:9px;border-radius:3px;display:inline-block}
+.lv-legend b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
+.lv-legend em{font-style:normal;color:var(--faint)}
+.legend{display:flex;gap:16px;color:var(--muted);font-size:12.5px;margin-bottom:8px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.legend .sw.total{background:var(--blue);opacity:.8}.legend .sw.err{background:var(--red)}
+.axis{display:flex;justify-content:space-between;gap:10px;color:var(--faint);font-size:12px;margin-top:7px}
 .row{display:flex;gap:18px;flex-wrap:wrap;color:var(--muted);font-size:13px}
-.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;
-       font-weight:700;letter-spacing:.04em}
-.badge.sev1{background:rgba(255,107,107,.14);color:var(--red);border:1px solid rgba(255,107,107,.4)}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11.5px;
+       font-weight:700;letter-spacing:.04em;white-space:nowrap}
+.badge.sev1{background:rgba(255,107,107,.14);color:var(--red);border:1px solid rgba(255,107,107,.42)}
 .badge.sev2{background:rgba(251,191,36,.13);color:var(--amber);border:1px solid rgba(251,191,36,.4)}
 .badge.sev3{background:rgba(34,211,238,.12);color:var(--cyan);border:1px solid rgba(34,211,238,.35)}
 .badge.bad{background:rgba(255,107,107,.12);color:var(--red)}
 .badge.ok{background:rgba(74,222,128,.12);color:var(--green)}
+.incident{position:relative;padding-left:22px;overflow:hidden}
+.incident:before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px;background:var(--line2)}
+.incident.sev1:before{background:linear-gradient(180deg,var(--red),rgba(255,107,107,.25))}
+.incident.sev2:before{background:linear-gradient(180deg,var(--amber),rgba(251,191,36,.2))}
+.incident.sev3:before{background:linear-gradient(180deg,var(--cyan),rgba(34,211,238,.2))}
+.inc-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.inc-head h3{margin:0;font-size:16.5px;font-weight:640;letter-spacing:-.15px;flex:1 1 320px;min-width:0}
+.meta{display:flex;flex-wrap:wrap;gap:8px 22px;margin:12px 0 4px}
+.meta .m{display:flex;flex-direction:column;gap:2px}
+.meta .mk{color:var(--faint);font-size:11px;text-transform:uppercase;letter-spacing:.07em}
+.meta .mv{font-size:13px;font-variant-numeric:tabular-nums}
+.inc-spark{display:flex;align-items:center;gap:12px;margin:10px 0 2px;max-width:560px}
+.inc-spark svg{flex:1 1 auto}
+.inc-spark .note{color:var(--faint);font-size:11.5px;white-space:nowrap}
+.causes{margin-top:8px}
+.cause{margin:12px 0 0;padding:11px 14px 12px;border-left:3px solid var(--line2);
+       background:rgba(255,255,255,.022);border-radius:0 10px 10px 0}
+.cause.first{border-left-color:var(--red);background:rgba(255,107,107,.045)}
+.cause .ch{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cause .rank{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;
+       border-radius:50%;background:#1b2637;color:var(--muted);font-size:11.5px;font-weight:700}
+.cause.first .rank{background:rgba(255,107,107,.2);color:var(--red)}
+.cause .tmpl{color:#c7d2e0;font-size:13.5px;flex:1 1 300px;min-width:0;word-break:break-word}
+.cause .score{position:relative;display:inline-flex;align-items:center;justify-content:center;
+       min-width:74px;height:22px;border-radius:999px;overflow:hidden;
+       border:1px solid var(--line2);background:#0d1524;font-size:11.5px}
+.cause .score .m{position:absolute;left:0;top:0;bottom:0;background:rgba(96,165,250,.22)}
+.cause.first .score .m{background:rgba(255,107,107,.24)}
+.cause .score b{position:relative;font-weight:700;font-variant-numeric:tabular-nums}
+.why{margin:7px 0 4px;padding-left:18px;color:var(--muted);font-size:12.5px}
+.why li{margin:1px 0}
+.why li::marker{color:var(--faint)}
+.ev{margin:4px 0 0;padding:5px 9px;border-radius:6px;background:#0a111d;border:1px solid #16202f;
+    color:#9fb0c6;font-size:12px;white-space:pre-wrap;word-break:break-word}
+.ev .g{color:var(--blue)}
+.more{color:var(--faint);font-size:12.5px;margin:10px 0 0}
+.signals{color:var(--faint);font-size:12px;margin-top:12px;border-top:1px dashed var(--line);padding-top:9px}
 table{width:100%;border-collapse:collapse;font-size:13.5px}
-th{text-align:left;color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase;
-   letter-spacing:.06em;padding:8px 10px;border-bottom:1px solid var(--line)}
-td{padding:8px 10px;border-bottom:1px solid rgba(31,41,55,.6);vertical-align:top}
+th{text-align:left;color:var(--muted);font-weight:600;font-size:11.5px;text-transform:uppercase;
+   letter-spacing:.07em;padding:8px 10px;border-bottom:1px solid var(--line2);white-space:nowrap}
+td{padding:9px 10px;border-bottom:1px solid rgba(30,41,59,.7);vertical-align:top}
 tr:last-child td{border-bottom:none}
-.num{text-align:right;font-variant-numeric:tabular-nums}
-.tmpl{color:#c7d2e0}
-.ev{color:var(--muted);font-size:12px;margin:3px 0 0;white-space:pre-wrap;word-break:break-word}
-.ev b{color:var(--blue)}
-.cause{margin:14px 0 0;padding:12px 14px;border-left:3px solid var(--line);
-       background:rgba(255,255,255,.02);border-radius:0 8px 8px 0}
-.cause.first{border-left-color:var(--red)}
-.cause .why{color:var(--muted);font-size:13px;margin:4px 0}
-.bar{height:6px;border-radius:3px;background:rgba(96,165,250,.35)}
-.foot{color:var(--muted);font-size:12.5px;margin-top:44px;border-top:1px solid var(--line);padding-top:14px}
+tbody tr:hover td{background:rgba(96,165,250,.045)}
+.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td.err{color:var(--red)}
+td.new{color:var(--cyan)}
+.tmpl{color:#c7d2e0;word-break:break-word}
+td.muted{color:var(--muted);font-size:12.5px;white-space:nowrap}
+.ev-note{color:var(--muted);font-size:12px;margin:3px 0 0;white-space:pre-wrap;word-break:break-word}
+.shape{width:150px}
+.hit td{background:rgba(255,107,107,.055)}
+.hit td:first-child{box-shadow:inset 3px 0 0 var(--red)}
+.flag{display:none;margin-left:6px;color:var(--red);font-weight:700}
+.hit .flag{display:inline}
+.barcell{width:170px}
+.vb{height:8px;border-radius:4px;background:rgba(96,165,250,.55);overflow:hidden;min-width:2px}
+.vb i{display:block;height:100%;background:var(--red)}
+.foot{color:var(--muted);font-size:12.5px;margin-top:46px;border-top:1px solid var(--line);padding-top:14px}
+@media (max-width:720px){.wrap{padding:18px 14px 44px}h1{font-size:23px}.shape,.barcell{display:none}}
 """
+
+#: Level -> (segment colour, css token)
+_LEVEL_STYLE = {
+    "CRITICAL": "#e11d48",
+    "ERROR": "#ff6b6b",
+    "WARNING": "#fbbf24",
+    "INFO": "#60a5fa",
+    "DEBUG": "#64748b",
+}
+_LEVEL_ORDER = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG")
+
+
+def _esc(value: object) -> str:
+    return html.escape(str(value), quote=True)
 
 
 def svg_sparkline(values: list[float], width: int = 640, height: int = 64,
-                  color: str = "#60a5fa") -> str:
+                  color: str = "#60a5fa", aria_label: str = "event volume sparkline") -> str:
     """Inline SVG area sparkline -- no JS, no external assets.
 
     The y axis gets 10% headroom so a flat series does not draw its line along
@@ -446,22 +582,39 @@ def svg_sparkline(values: list[float], width: int = 640, height: int = 64,
     area = "1,%d %s %d,%d" % (height - pad, line, width - 1, height - pad)
     return (
         '<svg viewBox="0 0 %d %d" width="100%%" height="%d" preserveAspectRatio="none" '
-        'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="event volume sparkline">'
-        '<polygon points="%s" fill="%s" opacity="0.22"/>'
-        '<polyline points="%s" fill="none" stroke="%s" stroke-width="1.6" '
+        'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="%s">'
+        '<polygon points="%s" fill="%s" opacity="0.20"/>'
+        '<polyline points="%s" fill="none" stroke="%s" stroke-width="1.7" '
         'stroke-linejoin="round" stroke-linecap="round"/>'
-        "</svg>" % (width, height, height, area, color, line, color)
+        "</svg>" % (width, height, height, _esc(aria_label), area, color, line, color)
     )
+
+
+def _chart_grid(width: int, height: int, base_y: int) -> str:
+    """Two dashed guide lines plus the baseline, drawn under the bars."""
+    usable = height - 6
+    lines = [
+        '<line x1="0" y1="%.1f" x2="%d" y2="%.1f" stroke="#1e293b" stroke-width="1" '
+        'stroke-dasharray="3 5"/>' % (base_y - usable, width, base_y - usable),
+        '<line x1="0" y1="%.1f" x2="%d" y2="%.1f" stroke="#1e293b" stroke-width="1" '
+        'stroke-dasharray="3 5"/>' % (base_y - usable * 0.5, width, base_y - usable * 0.5),
+        '<line x1="0" y1="%.1f" x2="%d" y2="%.1f" stroke="#2a3648" stroke-width="1"/>'
+        % (base_y, width, base_y),
+    ]
+    return "".join(lines)
 
 
 def svg_bars(values: list[float], width: int = 1100, height: int = 96,
              bar_color: str = "#60a5fa", error_values: list[float] | None = None,
-             error_color: str = "#ff6b6b") -> str:
+             error_color: str = "#ff6b6b", titles: list[str] | None = None,
+             aria_label: str = "events per bucket") -> str:
     """Inline SVG bar chart -- reads correctly for flat and spiky series alike.
 
     When error_values is supplied, the error share of each bucket is drawn as a
     second bar stacked on top in a contrasting colour, so an incident reads as
-    "traffic steady, errors climbing" instead of one flat line.
+    "traffic steady, errors climbing" instead of one flat line. Each bucket can
+    carry a ``titles`` entry; rendered as an SVG ``<title>`` it gives a native
+    hover tooltip with the exact numbers and costs no JavaScript.
     """
     if not values:
         return '<svg width="%d" height="%d"></svg>' % (width, height)
@@ -469,37 +622,41 @@ def svg_bars(values: list[float], width: int = 1100, height: int = 96,
     peak = max(values) or 1.0
     slot = width / float(count)
     gap = min(2.0, slot * 0.25)
+    base_y = height - 2
+    usable = height - 6
     bars = []
     for index, value in enumerate(values):
-        total_h = max(1.0, (value / peak) * (height - 4))
+        total_h = max(1.0, (value / peak) * usable)
         x = index * slot + gap / 2
         bar_w = max(1.0, slot - gap)
-        base_y = height - 2
         errors = float(error_values[index]) if error_values and index < len(error_values) else 0.0
         error_h = total_h * min(1.0, errors / value) if value else 0.0
         normal_h = total_h - error_h
+        parts = []
         if normal_h > 0:
-            bars.append(
+            parts.append(
                 '<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="%s" opacity="0.75"/>'
                 % (x, base_y - total_h, bar_w, normal_h, bar_color)
             )
         if error_h > 0:
-            bars.append(
+            parts.append(
                 '<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="%s"/>'
                 % (x, base_y - error_h, bar_w, error_h, error_color)
             )
+        tip = ""
+        if titles and index < len(titles) and titles[index]:
+            tip = "<title>%s</title>" % _esc(titles[index])
+        bars.append("<g>%s%s</g>" % (tip, "".join(parts)))
     return (
         '<svg viewBox="0 0 %d %d" width="100%%" height="%d" preserveAspectRatio="none" '
-        'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="events per bucket">'
-        "%s</svg>" % (width, height, height, "".join(bars))
+        'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="%s">'
+        "%s%s</svg>"
+        % (width, height, height, _esc(aria_label), _chart_grid(width, height, base_y),
+           "".join(bars))
     )
 
 
-def _esc(value: object) -> str:
-    return html.escape(str(value), quote=True)
-
-
-def _cluster_svg(cluster: Cluster, analysis: Analysis, width: int = 220) -> str:
+def _cluster_svg(cluster: Cluster, analysis: Analysis, width: int = 150) -> str:
     buckets = sorted(
         (key, count) for key, count in cluster.buckets(analysis.bucket_seconds).items() if key
     )
@@ -509,154 +666,301 @@ def _cluster_svg(cluster: Cluster, analysis: Analysis, width: int = 220) -> str:
     return svg_sparkline([float(v) for _, v in buckets], width=width, height=34, color=color)
 
 
-def _render_incident_html(incident: Incident) -> str:
+def _headline(analysis: Analysis) -> str:
+    """One honest sentence: how many incidents there are and how bad the worst is."""
+    incidents = analysis.incidents
+    if not incidents:
+        return "No incidents detected across %s events" % _num(analysis.events)
+    critical = [incident for incident in incidents if incident.severity == "CRITICAL"]
+    lead = critical[0] if critical else incidents[0]
+    when = lead.start.strftime("%H:%M") if lead.start else "-"
+    plural = "" if len(incidents) == 1 else "s"
+    if critical:
+        return "%d incident%s, %d critical &mdash; first SEV-1 at %s" % (
+            len(incidents), plural, len(critical), when)
+    return "%d incident%s, none critical &mdash; first at %s" % (len(incidents), plural, when)
+
+
+def _cards_html(analysis: Analysis, peak: int) -> str:
+    parsed, lines = analysis.stats.parsed, analysis.stats.lines
+    kinds = len({anomaly.kind for anomaly in analysis.anomalies})
+    critical = sum(1 for incident in analysis.incidents if incident.severity == "CRITICAL")
+    cards = [
+        ("events", _num(analysis.events),
+         "parsed %s of %s lines" % (_pct(parsed, lines), _num(lines)), ""),
+        ("templates", _num(analysis.template_count), "drain clusters", ""),
+        ("errors", _num(analysis.errors), "%s of events" % _pct(analysis.errors, analysis.events),
+         "bad" if analysis.errors else "good"),
+        ("warnings", _num(analysis.warnings),
+         "%s of events" % _pct(analysis.warnings, analysis.events),
+         "warn" if analysis.warnings else ""),
+        ("anomalies", _num(len(analysis.anomalies)),
+         "%d detector kind%s" % (kinds, "" if kinds == 1 else "s"), ""),
+        ("incidents", _num(len(analysis.incidents)),
+         "%d critical" % critical if analysis.incidents else "none found",
+         "warn" if analysis.incidents else "good"),
+        ("span", _human_duration(analysis.span_seconds),
+         "bucket " + _bucket_label(analysis.bucket_seconds), ""),
+        ("peak / bucket", _num(peak), "events in the busiest bucket", ""),
+    ]
+    return "".join(
+        '<div class="card %s"><div class="k">%s</div><div class="v">%s</div>'
+        '<div class="h">%s</div></div>' % (cls, _esc(key), _esc(value), _esc(hint))
+        for key, value, hint, cls in cards
+    )
+
+
+def _levels_html(analysis: Analysis) -> str:
+    """Stacked bar of how the accepted events split across log levels."""
+    total = analysis.events
+    rows = [(level, analysis.levels.get(level, 0)) for level in _LEVEL_ORDER]
+    rows = [(level, count) for level, count in rows if count]
+    if not rows or not total:
+        return ""
+    segments: list[str] = []
+    legend: list[str] = []
+    for level, count in rows:
+        colour = _LEVEL_STYLE[level]
+        share = 100.0 * count / total
+        segments.append(
+            '<span class="seg" style="width:%.2f%%;background:%s" title="%s: %s events (%s)">'
+            "</span>" % (share, colour, level, _num(count), _pct(count, total))
+        )
+        legend.append(
+            '<span class="lg"><i style="background:%s"></i>%s <b>%s</b> <em>%s</em></span>'
+            % (colour, level, _num(count), _pct(count, total))
+        )
+    return (
+        '<div class="panel lv"><div class="lv-head"><b>Log levels</b>'
+        '<span class="n">share of %s accepted events</span></div>'
+        '<div class="lv-bar">%s</div><div class="lv-legend">%s</div></div>'
+        % (_num(total), "".join(segments), "".join(legend))
+    )
+
+
+def _incident_svg(incident: Incident, analysis: Analysis) -> str:
+    """Errors per bucket across the incident window -- the shape of the outage."""
+    errors = analysis.error_histogram()
+    if not errors:
+        return ""
+    keys = sorted(errors)
+    start = incident.start or keys[0]
+    end = incident.end or keys[-1]
+    window = [float(errors[key]) for key in keys if start <= key <= end]
+    if not window or max(window) == 0:
+        return ""
+    return svg_sparkline(window, width=480, height=44, color="#ff6b6b",
+                         aria_label="errors per bucket across the incident")
+
+
+def _cause_html(index: int, cause, top_score: float) -> str:
+    meter = 0.0 if top_score <= 0 else max(6.0, 100.0 * float(cause.score) / top_score)
+    reasons = "".join("<li>%s</li>" % _esc(reason) for reason in cause.reasons[:3])
+    evidence = "".join(
+        '<pre class="ev mono"><span class="g">&gt;</span> %s</pre>' % _esc(line)
+        for line in cause.evidence[:2]
+    )
+    return (
+        '<div class="cause%s">'
+        '<div class="ch"><span class="rank">%d</span>'
+        '<span class="tmpl mono">%s</span>'
+        '<span class="score" title="rubric score: severity, novelty, first-mover, error density">'
+        '<i class="m" style="width:%.0f%%"></i><b>%.1f</b></span></div>'
+        '<ul class="why">%s</ul>%s</div>'
+        % (" first" if index == 1 else "", index, _esc(_short(cause.template, 108)),
+           meter, cause.score, reasons, evidence)
+    )
+
+
+def _render_incident_html(incident: Incident, analysis: Analysis) -> str:
     sev = "sev1" if incident.severity_label == "SEV-1" else (
         "sev2" if incident.severity_label == "SEV-2" else "sev3")
     state = ('<span class="badge bad">STILL OPEN</span>' if incident.still_open
              else '<span class="badge ok">recovered</span>')
     window = "unknown"
     if incident.start and incident.end:
-        window = "%s &rarr; %s (%s)" % (
+        window = "%s &rarr; %s" % (
             incident.start.strftime("%Y-%m-%d %H:%M:%S"),
             incident.end.strftime("%H:%M:%S"),
-            _human_duration(incident.duration_seconds),
         )
-    causes = []
-    for index, cause in enumerate(incident.root_causes[:4], 1):
-        reasons = "".join('<div class="why">&#183; %s</div>' % _esc(r) for r in cause.reasons[:3])
-        evidence = "".join(
-            '<p class="ev mono"><b>&gt;</b> %s</p>' % _esc(line) for line in cause.evidence[:2]
-        )
-        causes.append(
-            '<div class="cause%s">'
-            '<div><b>cause %d</b> &nbsp;<span class="tmpl mono">%s</span> '
-            '&nbsp;<span class="badge %s">score %.1f</span></div>%s%s</div>'
-            % (" first" if index == 1 else "", index, _esc(_short(cause.template, 110)),
-               "sev1" if cause.severity == "CRITICAL" else "sev2", cause.score,
-               reasons, evidence)
-        )
+    meta = [
+        ("window", window),
+        ("duration", _human_duration(incident.duration_seconds)),
+        ("peak", incident.peak.strftime("%H:%M:%S") if incident.peak else "-"),
+        ("peak events", _num(incident.peak_events)),
+        ("errors", _num(incident.errors)),
+        ("confidence", "%.0f" % incident.confidence),
+    ]
+    meta_html = "".join(
+        '<div class="m"><span class="mk">%s</span><span class="mv">%s</span></div>' % (key, value)
+        for key, value in meta
+    )
+    causes = incident.root_causes[:4]
+    top_score = float(causes[0].score) if causes else 0.0
+    causes_html = "".join(
+        _cause_html(index, cause, top_score) for index, cause in enumerate(causes, 1)
+    )
+    extra = len(incident.root_causes) - len(causes)
+    if extra > 0:
+        causes_html += ('<div class="more">%d more cause candidate(s) in the JSON export</div>'
+                        % extra)
     kinds = sorted({anomaly.kind for anomaly in incident.anomalies})
+    spark = _incident_svg(incident, analysis)
+    spark_html = (
+        '<div class="inc-spark">%s<span class="note">errors per bucket</span></div>' % spark
+        if spark else ""
+    )
     return (
-        '<div class="panel">'
-        '<h3><span class="badge %s">%s</span> &nbsp;%s &nbsp;%s</h3>'
-        '<div class="row"><span>%s</span><span>peak %s &#183; %d events</span>'
-        '<span>%d errors</span><span>confidence %.0f</span><span>signals: %s</span></div>%s'
-        "</div>"
+        '<article class="panel incident %s">'
+        '<div class="inc-head"><span class="badge %s">%s</span><h3>%s</h3>%s</div>'
+        '<div class="meta">%s</div>%s<div class="causes">%s</div>'
+        '<div class="signals">signals: %s</div></article>'
         % (
-            sev, incident.severity_label, _esc(incident.title), state, window,
-            incident.peak.strftime("%H:%M:%S") if incident.peak else "-",
-            incident.peak_events, incident.errors, incident.confidence,
-            _esc(", ".join(kinds)), "".join(causes),
+            sev, sev, incident.severity_label, _esc(incident.title), state, meta_html,
+            spark_html, causes_html, _esc(", ".join(kinds) if kinds else "none"),
         )
     )
+
+
+def _template_rows(analysis: Analysis, top: int) -> str:
+    rows_html = []
+    for cluster in sorted(analysis.clusters, key=lambda c: (-c.count, c.cluster_id))[:top]:
+        level = cluster.severity
+        badge = "sev1" if level in ("ERROR", "CRITICAL") else (
+            "sev2" if level == "WARNING" else "sev3")
+        first = cluster.first_seen.strftime("%m-%d %H:%M:%S") if cluster.first_seen else "-"
+        samples = "".join('<p class="ev-note mono">&#183; %s</p>' % _esc(sample)
+                          for sample in cluster.samples[:1])
+        rows_html.append(
+            '<tr><td class="num">%s</td><td class="num%s">%s</td>'
+            '<td><span class="badge %s">%s</span></td><td class="muted mono">%s</td>'
+            '<td><div class="tmpl mono">%s</div>%s</td><td class="shape">%s</td></tr>'
+            % (
+                _num(cluster.count), " err" if cluster.error_count else "",
+                _num(cluster.error_count), badge, _esc(level), _esc(first),
+                _esc(_short(cluster.template, 96)), samples, _cluster_svg(cluster, analysis),
+            )
+        )
+    return "".join(rows_html)
+
+
+def _timeline_rows(analysis: Analysis, limit: int = 40) -> str:
+    rows = analysis.timeline_rows()[-limit:]
+    if not rows:
+        return ""
+    peak = max((float(row["events"]) for row in rows), default=1.0) or 1.0
+    anomaly_buckets = {anomaly.bucket for anomaly in analysis.anomalies if anomaly.bucket}
+    out = []
+    for row in rows:
+        bucket = row["bucket"]
+        events = float(row["events"])
+        errors = float(row["errors"])
+        width = 100.0 * events / peak
+        error_width = width * min(1.0, errors / events) if events else 0.0
+        hit = bucket in anomaly_buckets
+        tip = "%s -- %s events, %s errors, %s new template(s)" % (
+            bucket.strftime("%m-%d %H:%M"), _num(events), _num(errors), row["new_templates"])
+        out.append(
+            '<tr%s><td class="mono">%s<span class="flag">!</span></td><td class="num">%s</td>'
+            '<td class="num%s">%s</td><td class="num%s">%s</td>'
+            '<td class="barcell"><div class="vb" style="width:%.1f%%" title="%s">'
+            '<i style="width:%.1f%%"></i></div></td>'
+            '<td class="tmpl mono">%s</td></tr>'
+            % (
+                ' class="hit"' if hit else "", bucket.strftime("%m-%d %H:%M"), _num(events),
+                " err" if errors else "", _num(errors),
+                " new" if row["new_templates"] else "", str(row["new_templates"]),
+                width, _esc(tip), error_width, _esc(_short(str(row["top_template"]), 78)),
+            )
+        )
+    return "".join(out)
 
 
 def html_report(analysis: Analysis, top: int = 10, title: str = "logscope report") -> str:
     """Build a single-file dark HTML report; returns the document as a string."""
-    hist = list(analysis.histogram().values())
-    cards = [
-        ("events", _num(analysis.events), ""),
-        ("templates", _num(analysis.template_count), ""),
-        ("errors", _num(analysis.errors), "bad" if analysis.errors else "good"),
-        ("error rate", _pct(analysis.errors, analysis.events),
-         "bad" if analysis.error_rate >= 0.05 else ""),
-        ("anomalies", _num(len(analysis.anomalies)), ""),
-        ("incidents", _num(len(analysis.incidents)),
-         "warn" if analysis.incidents else "good"),
-        ("span", _human_duration(analysis.span_seconds), ""),
-        ("parsed", _pct(analysis.stats.parsed, analysis.stats.lines), ""),
+    hist = analysis.histogram()
+    errors_by_bucket = analysis.error_histogram()
+    keys = list(hist.keys())
+    peak = max(hist.values()) if hist else 0
+    titles = [
+        "%s -- %s events, %s errors (%s)"
+        % (key.strftime("%m-%d %H:%M"), _num(hist[key]), _num(errors_by_bucket.get(key, 0)),
+           _pct(errors_by_bucket.get(key, 0), hist[key]))
+        for key in keys
     ]
-    card_html = "".join(
-        '<div class="card %s"><div class="k">%s</div><div class="v">%s</div></div>'
-        % (cls, _esc(key), _esc(value))
-        for key, value, cls in cards
+    bars = svg_bars(
+        [float(value) for value in hist.values()],
+        width=1100,
+        height=112,
+        error_values=[float(errors_by_bucket.get(key, 0)) for key in keys],
+        titles=titles,
+        aria_label="events per bucket, error share stacked in red",
     )
-
-    template_rows = []
-    for cluster in sorted(analysis.clusters, key=lambda c: (-c.count, c.cluster_id))[:top]:
-        level_badge = "sev1" if cluster.severity in ("ERROR", "CRITICAL") else (
-            "sev2" if cluster.severity == "WARNING" else "sev3")
-        samples = "".join('<p class="ev mono">&#183; %s</p>' % _esc(s)
-                          for s in cluster.samples[:1])
-        template_rows.append(
-            '<tr><td class="num">%s</td><td class="num">%s</td>'
-            '<td><span class="badge %s">%s</span></td>'
-            '<td class="tmpl mono">%s%s</td><td>%s</td></tr>'
-            % (
-                _num(cluster.count), _num(cluster.error_count), level_badge,
-                _esc(cluster.severity), _esc(_short(cluster.template, 96)), samples,
-                _cluster_svg(cluster, analysis),
-            )
-        )
-
-    incidents_html = "".join(
-        _render_incident_html(incident) for incident in analysis.incidents[:top]
-    ) or '<div class="panel"><b>No incidents detected.</b> Every template stayed inside its baseline.</div>'
-
-    rows = analysis.timeline_rows()[-40:]
-    peak = max((row["events"] for row in rows), default=1) or 1
-    timeline_rows = "".join(
-        '<tr><td class="mono">%s</td><td class="num">%s</td><td class="num">%s</td>'
-        '<td><div class="bar" style="width:%.1f%%"></div></td>'
-        '<td class="tmpl mono">%s</td></tr>'
+    axis_html = (
+        '<div class="axis"><span>%s</span><span>peak %s events/bucket &#183; %d buckets</span>'
+        "<span>%s</span></div>"
         % (
-            row["bucket"].strftime("%m-%d %H:%M"), _num(float(row["events"])),
-            _num(float(row["errors"])), 100.0 * float(row["events"]) / peak,
-            _esc(_short(str(row["top_template"]), 78)),
+            keys[0].strftime("%Y-%m-%d %H:%M") if keys else "-",
+            _num(peak), len(keys),
+            keys[-1].strftime("%Y-%m-%d %H:%M") if keys else "-",
         )
-        for row in rows
     )
+    incidents_html = "".join(
+        _render_incident_html(incident, analysis) for incident in analysis.incidents[:top]
+    ) or ('<div class="panel"><b>No incidents detected.</b> Every template stayed inside '
+          "its baseline.</div>")
 
     return """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>%(title)s</title><style>%(css)s</style></head>
 <body><div class="wrap">
-<h1>logscope</h1>
-<p class="sub">%(origin)s &nbsp;&#183;&nbsp; %(events)s events &nbsp;&#183;&nbsp; format %(fmt)s
- &nbsp;&#183;&nbsp; bucket %(bucket)s &nbsp;&#183;&nbsp; %(span)s &nbsp;&#183;&nbsp; parsed %(parsed)s</p>
+<div class="top"><div class="brand"><span class="glyph"></span>logscope</div>
+<div class="chips"><span class="chip">v%(version)s</span>
+<span class="chip">offline report</span><span class="chip">bucket %(bucket)s</span></div></div>
+<h1>%(headline)s</h1>
+<p class="sub"><b>%(origin)s</b> &nbsp;&#183;&nbsp; format %(fmt)s
+ &nbsp;&#183;&nbsp; %(events)s events &nbsp;&#183;&nbsp; %(template_count)s templates
+ &nbsp;&#183;&nbsp; %(span)s span &nbsp;&#183;&nbsp; parsed %(parsed)s of %(lines)s lines</p>
 <div class="cards">%(cards)s</div>
-<h2>Volume across the run <span class="n">per %(bucket)s bucket, gaps filled with zero</span></h2>
-<div class="panel">%(spark)s
-<div class="row"><span>peak %(peak)s events/bucket</span><span>%(buckets)d buckets</span>
-<span>first %(first)s</span><span>last %(last)s</span></div></div>
+%(levels)s
+<h2>Volume across the run <span class="n">per %(bucket)s bucket, gaps filled with zero;
+hover a bar for its numbers</span></h2>
+<div class="panel"><div class="legend"><span><i class="sw total"></i>events</span>
+<span><i class="sw err"></i>errors</span></div>%(bars)s%(axis)s</div>
 <h2>Incidents <span class="n">%(inc_count)d ranked, grouped by time + template prefix</span></h2>
 %(incidents)s
 <h2>Top templates <span class="n">drain-style clusters, &lt;*&gt; = masked variable</span></h2>
 <div class="panel"><table><thead><tr><th class="num">count</th><th class="num">errors</th>
-<th>level</th><th>template</th><th>volume shape</th></tr></thead><tbody>%(templates)s</tbody></table></div>
-<h2>Timeline <span class="n">last %(nrows)d buckets</span></h2>
+<th>level</th><th>first seen</th><th>template</th><th class="shape">volume shape</th></tr></thead>
+<tbody>%(template_rows)s</tbody></table></div>
+<h2>Timeline <span class="n">last %(nrows)d buckets, rows marked ! carry an anomaly</span></h2>
 <div class="panel"><table><thead><tr><th>bucket</th><th class="num">events</th>
-<th class="num">errors</th><th>relative volume</th><th>leading template</th></tr></thead>
+<th class="num">errors</th><th class="num">new</th><th class="barcell">relative volume</th>
+<th>leading template</th></tr></thead>
 <tbody>%(timeline)s</tbody></table></div>
 <p class="foot">Generated by logscope %(version)s -- offline, zero dependencies, deterministic.
 Every number above comes from the log you passed in; no template, sample or figure is synthesised.</p>
 </div></body></html>""" % {
         "title": _esc(title),
         "css": _CSS,
-        "origin": _esc(analysis.origin),
-        "events": _num(analysis.events),
-        "fmt": _esc(analysis.fmt),
+        "version": _esc(__import__("logscope").__version__),
         "bucket": _esc(_bucket_label(analysis.bucket_seconds)),
+        "headline": _headline(analysis),
+        "origin": _esc(analysis.origin),
+        "fmt": _esc(analysis.fmt),
+        "events": _num(analysis.events),
+        "template_count": _num(analysis.template_count),
         "span": _human_duration(analysis.span_seconds),
         "parsed": _pct(analysis.stats.parsed, analysis.stats.lines),
-        "cards": card_html,
-        "spark": svg_bars(
-            hist,
-            width=1100,
-            height=96,
-            error_values=[analysis.error_histogram().get(key, 0) for key in analysis.histogram()],
-        ),
-        "peak": _num(max(hist) if hist else 0),
-        "buckets": len(hist),
-        "first": _esc(analysis.span_start.strftime("%Y-%m-%d %H:%M:%S")
-                      if analysis.span_start else "-"),
-        "last": _esc(analysis.span_end.strftime("%Y-%m-%d %H:%M:%S")
-                     if analysis.span_end else "-"),
+        "lines": _num(analysis.stats.lines),
+        "cards": _cards_html(analysis, peak),
+        "levels": _levels_html(analysis),
+        "bars": bars,
+        "axis": axis_html,
         "inc_count": len(analysis.incidents),
         "incidents": incidents_html,
-        "templates": "".join(template_rows),
-        "timeline": timeline_rows,
-        "nrows": len(rows),
-        "version": _esc(__import__("logscope").__version__),
+        "template_rows": _template_rows(analysis, top),
+        "timeline": _timeline_rows(analysis),
+        "nrows": min(40, len(analysis.timeline_rows())),
     }

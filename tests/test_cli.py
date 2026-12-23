@@ -33,7 +33,7 @@ def test_version(capsys):
 
 
 def test_subcommand_help(capsys):
-    for command in ("analyze", "incidents", "timeline", "templates", "report", "formats"):
+    for command in ("analyze", "incidents", "timeline", "templates", "report", "sarif", "formats"):
         with pytest.raises(SystemExit) as info:
             main([command, "--help"])
         assert info.value.code == 0
@@ -182,12 +182,17 @@ def test_unknown_format_exits_two(capsys, incident_log, tmp_path):
     assert "unknown --format" in err
 
 
-def test_multiple_paths_rejected(capsys, incident_log, tmp_path):
-    path = tmp_path / "app.log"
-    path.write_text("\n".join(incident_log) + "\n", encoding="utf-8")
-    code, _, err = run(capsys, "analyze", str(path), str(path))
-    assert code == 2
-    assert "one log at a time" in err
+def test_multiple_paths_are_merged(capsys, incident_log, tmp_path):
+    first = tmp_path / "api.log"
+    second = tmp_path / "worker.log"
+    first.write_text("\n".join(incident_log[:60]) + "\n", encoding="utf-8")
+    second.write_text("\n".join(incident_log[60:]) + "\n", encoding="utf-8")
+    code, out, err = run(capsys, "analyze", str(first), str(second), "--json", "--quiet")
+    payload = json.loads(out)
+    assert code == 0
+    assert err == ""
+    assert payload["events"] == len(incident_log)
+    assert payload["origin"] == "%s + %s" % (first, second)
 
 
 def test_bucket_flag_accepts_units(capsys, incident_log, tmp_path):

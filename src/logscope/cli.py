@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from typing import TextIO
 
 from logscope import __version__
-from logscope.engine import Analysis, AnalysisConfig, analyze, parse_time_spec
+from logscope.engine import Analysis, AnalysisConfig, analyze_paths, parse_time_spec
 from logscope.formats import FORMATS, LEVEL_ORDER
 from logscope.render import (
     html_report,
@@ -30,6 +30,7 @@ from logscope.render import (
     render_templates,
     render_timeline,
 )
+from logscope.sarif import sarif_json
 
 __all__ = ["main", "build_parser"]
 
@@ -37,9 +38,11 @@ PROG = "logscope"
 
 EPILOG = """examples:
   logscope analyze app.log
+  logscope incidents api.log worker.log
   logscope incidents app.log --bucket 1m --top 5
   logscope timeline app.log --since 09:12 --until 09:20
   logscope report app.log --out report.html
+  logscope sarif app.log --out findings.sarif
   tail -f app.log | logscope analyze - --grep timeout
 
 exit codes: 0 clean, 1 findings over --fail-on, 2 usage error.
@@ -97,7 +100,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("paths", nargs="*", metavar="LOG",
-                        help="log file(s) to analyse, or - for stdin (default: stdin)")
+                        help="log (- for stdin, the default); several files are merged "
+                             "into one timeline")
     common.add_argument("--format", default="auto", metavar="FMT",
                         help="input dialect: auto (default), %s" % ", ".join(FORMATS))
     common.add_argument("--bucket", type=_bucket, default=0, metavar="SIZE",
@@ -164,12 +168,22 @@ def build_parser() -> argparse.ArgumentParser:
                             help="output file (default logscope-report.html)")
     report_cmd.set_defaults(handler=_cmd_report)
 
+    sarif_cmd = sub.add_parser(
+        "sarif", parents=[common], help="write incidents as a SARIF 2.1.0 document",
+        description="Write the ranked incidents as SARIF 2.1.0 results, the format "
+                    "GitHub code scanning and most CI dashboards consume.",
+    )
+    sarif_cmd.add_argument("--out", default="logscope.sarif", metavar="FILE",
+                           help="output file (default logscope.sarif; --json writes the "
+                                "document to stdout instead)")
+    sarif_cmd.set_defaults(handler=_cmd_sarif)
+
     formats_cmd = sub.add_parser(
         "formats", help="detect the input dialect and explain the decision",
-        description="Run auto-detection on a sample and show per-format scores.",
+        description="Run auto-detection on a sample of each log and show per-format scores.",
     )
     formats_cmd.add_argument("paths", nargs="*", metavar="LOG",
-                             help="log file(s), or - for stdin (default: stdin)")
+                             help="log(s) to inspect, or - for stdin (default: stdin)")
     formats_cmd.add_argument("--sample", type=_positive, default=200, metavar="N",
                              help="lines to sample (default 200)")
     formats_cmd.set_defaults(handler=_cmd_formats)
@@ -202,16 +216,10 @@ def _config(args: argparse.Namespace) -> AnalysisConfig:
     return cfg
 
 
-def _single_path(args: argparse.Namespace) -> str:
+def _paths(args: argparse.Namespace) -> list[str]:
+    """Paths given on the command line; no path means stdin."""
     paths = list(getattr(args, "paths", []) or [])
-    if not paths:
-        return "-"
-    if len(paths) > 1:
-        raise ValueError(
-            "this command takes one log at a time (got %d); concatenate them first "
-            "with 'cat a.log b.log | logscope %s -'" % (len(paths), args.command or "analyze")
-        )
-    return paths[0]
+    return paths or ["-"]
 
 
 def _gate(analysis: Analysis, fail_on: str | None) -> int:
@@ -238,7 +246,7 @@ def _emit(text: str, stream: TextIO | None = None) -> None:
 # --------------------------------------------------------------------------
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
-    analysis = analyze(_single_path(args), _config(args))
+    analysis = analyze_paths(_paths(args), _config(args))
     palette = palette_for(sys.stdout, args.color)
     if args.as_json:
         _emit(render_json(analysis, args.top))
@@ -248,7 +256,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
 
 def _cmd_incidents(args: argparse.Namespace) -> int:
-    analysis = analyze(_single_path(args), _config(args))
+    analysis = analyze_paths(_paths(args), _config(args))
     palette = palette_for(sys.stdout, args.color)
     if args.as_json:
         payload = {
@@ -264,7 +272,7 @@ def _cmd_incidents(args: argparse.Namespace) -> int:
 
 
 def _cmd_timeline(args: argparse.Namespace) -> int:
-    analysis = analyze(_single_path(args), _config(args))
+    analysis = analyze_paths(_paths(args), _config(args))
     palette = palette_for(sys.stdout, args.color)
     if args.as_json:
         payload = {
@@ -288,7 +296,7 @@ def _cmd_timeline(args: argparse.Namespace) -> int:
 
 
 def _cmd_templates(args: argparse.Namespace) -> int:
-    analysis = analyze(_single_path(args), _config(args))
+    analysis = analyze_paths(_paths(args), _config(args))
     palette = palette_for(sys.stdout, args.color)
     if args.as_json:
         _emit(render_json(analysis, args.top))
@@ -298,7 +306,7 @@ def _cmd_templates(args: argparse.Namespace) -> int:
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
-    analysis = analyze(_single_path(args), _config(args))
+    analysis = analyze_paths(_paths(args), _config(args))
     document = html_report(analysis, args.top, title="logscope report -- %s" % analysis.origin)
     out = pathlib.Path(args.out)
     if out.parent and not out.parent.exists():
@@ -314,8 +322,34 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return _gate(analysis, args.fail_on)
 
 
+def _cmd_sarif(args: argparse.Namespace) -> int:
+    analysis = analyze_paths(_paths(args), _config(args))
+    document = sarif_json(analysis, args.top)
+    if args.as_json:
+        _emit(document)
+        return _gate(analysis, args.fail_on)
+    out = pathlib.Path(args.out)
+    if out.parent and not out.parent.exists():
+        out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        out.write_text(document, encoding="utf-8")
+    except OSError as exc:
+        raise ValueError("cannot write %s: %s" % (out, exc)) from exc
+    if not args.quiet:
+        size = out.stat().st_size
+        _emit("wrote %s (%s bytes, %d SARIF result(s) from %d incident(s))"
+              % (out, format(size, ","), min(len(analysis.incidents), args.top),
+                 len(analysis.incidents)))
+    return _gate(analysis, args.fail_on)
+
+
 def _cmd_formats(args: argparse.Namespace) -> int:
-    path = _single_path(args)
+    blocks = [_format_block(path, args.sample) for path in _paths(args)]
+    _emit("\n\n".join(blocks))
+    return 0
+
+
+def _format_block(path: str, sample_size: int) -> str:
     from logscope.formats import _score, detect_format
 
     stream = sys.stdin if path == "-" else open(path, encoding="utf-8", errors="replace")
@@ -323,7 +357,7 @@ def _cmd_formats(args: argparse.Namespace) -> int:
         head = []
         for line in stream:
             head.append(line)
-            if len(head) >= args.sample:
+            if len(head) >= sample_size:
                 break
     finally:
         if path != "-":
@@ -331,8 +365,8 @@ def _cmd_formats(args: argparse.Namespace) -> int:
     sample = [line for line in head if line.strip()]
     if not sample:
         raise ValueError("no non-empty lines found in %s" % (path if path != "-" else "stdin"))
-    scores = _score(sample[: args.sample])
-    winner = detect_format(sample, args.sample)
+    scores = _score(sample[:sample_size])
+    winner = detect_format(sample, sample_size)
     lines = [
         "%s  %s" % (path if path != "-" else "<stdin>", "(%d sampled lines)" % len(sample)),
         "",
@@ -343,8 +377,7 @@ def _cmd_formats(args: argparse.Namespace) -> int:
         lines.append("  %s %-8s %6d" % (marker, fmt, mixed))
     lines.append("")
     lines.append("  detected: %s" % winner)
-    _emit("\n".join(lines))
-    return 0
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------

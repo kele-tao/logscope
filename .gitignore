@@ -14,6 +14,7 @@ htmlcov/
 
 # Local run artefacts
 logscope-report.html
+logscope.sarif
 .tmp-shot/
 
 # Editors / OS

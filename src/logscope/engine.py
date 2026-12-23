@@ -8,15 +8,16 @@ from __future__ import annotations
 
 import datetime as _dt
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 
 from logscope.detect import Anomaly, Detector, DetectorConfig, estimate_bucket
-from logscope.formats import Event, ParseStats, Reader, open_events
+from logscope.formats import Event, ParseStats, Reader, open_events, open_events_many
 from logscope.incidents import Incident, IncidentConfig, group_incidents
 from logscope.miner import Cluster, Miner
 
-__all__ = ["Analysis", "AnalysisConfig", "analyze", "analyze_lines", "TimeFilter", "parse_time"]
+__all__ = ["Analysis", "AnalysisConfig", "analyze", "analyze_lines", "analyze_paths",
+           "TimeFilter", "parse_time"]
 
 
 @dataclass(slots=True)
@@ -385,17 +386,30 @@ def _span(clusters: Iterable[Cluster]) -> tuple[_dt.datetime | None, _dt.datetim
 
 def analyze(path: str, config: AnalysisConfig | None = None) -> Analysis:
     """Analyse a log file (or "-" for stdin) and return the full result."""
+    return analyze_paths([path], config)
+
+
+def analyze_paths(paths: Sequence[str], config: AnalysisConfig | None = None) -> Analysis:
+    """Analyse one or more logs as a single timeline.
+
+    Several files are read one after another through the same miner and
+    detectors, so an incident that starts in ``api.log`` and shows up again in
+    ``worker.log`` is one incident with one ranked cause list. Each file keeps
+    its own dialect detection. Timestamps are used exactly as they are written
+    in the files: nothing is shifted, so the caller decides whether the clocks
+    are comparable.
+    """
     import time
 
     cfg = config or AnalysisConfig()
     cfg.validate()
+    wanted = list(paths) or ["-"]
     started = time.perf_counter()
-    reader = open_events(path, fmt=cfg.fmt)
+    reader = open_events_many(wanted, fmt=cfg.fmt)
     try:
-        return _pipeline(reader, path, cfg, started)
+        return _pipeline(reader, reader.origin, cfg, started)
     finally:
-        if path != "-":
-            reader.stream.close()
+        reader.close()
 
 
 def analyze_lines(lines: Iterable[str], config: AnalysisConfig | None = None) -> Analysis:
